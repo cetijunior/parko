@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Durrës Park Finder (MVP)</title>
+
+  <!-- Tailwind via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+    body {
+      font-family: 'Inter', sans-serif;
+      background-color: #f7f9fc;
+    }
+  </style>
+</head>
+<body class="min-h-screen">
+  <div id="modal-container"></div>
+
+  <div class="max-w-4xl mx-auto p-4 sm:p-6 lg:p-8">
+    <!-- Header -->
+    <header class="bg-white shadow-lg rounded-xl p-5 mb-6">
+      <h1 class="text-3xl font-extrabold text-indigo-700">Durrës Park Finder</h1>
+      <p class="text-gray-500 mt-1">
+        Find parking instantly and report availability. MVP for Durrës, Albania.
+      </p>
+      <div class="mt-4 text-xs text-gray-500 border-t pt-2">
+        <p id="status-message">Initializing Firebase...</p>
+        <p id="user-id-display" class="truncate">User ID: N/A</p>
+      </div>
+    </header>
+
+    <!-- Map Placeholder -->
+    <section id="parking-map" class="mb-8 p-4 bg-gray-100 rounded-xl shadow-lg">
+      <!-- Filled by JS -->
+    </section>
+
+    <!-- Parking List -->
+    <section class="space-y-4">
+      <h2 class="text-2xl font-bold text-gray-800 mb-4">Available Parking Zones</h2>
+      <div id="parking-list" class="space-y-4">
+        <div class="text-center text-gray-500 p-8 bg-white rounded-xl shadow-inner">
+          Loading parking data...
+        </div>
+      </div>
+    </section>
+
+    <!-- Crowdsourcing CTA -->
+    <footer class="mt-8 p-6 bg-indigo-600 rounded-xl text-white shadow-2xl">
+      <h3 class="text-xl font-bold mb-2">Be part of the solution!</h3>
+      <p class="text-sm mb-4">
+        Your real-time report helps drivers in Durrës avoid traffic and chaos.
+      </p>
+      <button
+        onclick="window.alertModal('Feature Coming Soon', 'In a full app, this button would use your GPS location to find the nearest zone and ask for a quick status report.');"
+        class="w-full bg-white text-indigo-600 font-extrabold py-3 rounded-lg hover:bg-gray-100 transition duration-150 shadow-md"
+      >
+        Quick Report (Based on GPS)
+      </button>
+    </footer>
+  </div>
+
+  <!-- Firebase + App Logic -->
+  <script type="module">
+    import {
+      initializeApp
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import {
+      getAuth,
+      signInAnonymously,
+      signInWithCustomToken,
+      onAuthStateChanged
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import {
+      getFirestore,
+      doc,
+      onSnapshot,
+      collection,
+      query,
+      setDoc,
+      getDocs,
+      addDoc,
+      serverTimestamp
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // --- GLOBAL ENV (Canvas / fallback) ---
+    const appId = typeof __app_id !== "undefined" ? __app_id : "default-app-id";
+    const firebaseConfig =
+      typeof __firebase_config !== "undefined"
+        ? JSON.parse(__firebase_config)
+        : null;
+    const initialAuthToken =
+      typeof __initial_auth_token !== "undefined"
+        ? __initial_auth_token
+        : null;
+
+    let db, auth, userId = null;
+
+    // --- MOCK STATIC DATA (MVP seed) ---
+    const MOCK_ZONES = [
+      {
+        id: "durres_port",
+        name: "Durrës Port Parking (Off-Street)",
+        lat: 41.3105,
+        lng: 19.4503,
+        capacity: 150,
+        price: "100 ALL/hr",
+        payment: "Ticket / Cash",
+        status: "Green"
+      },
+      {
+        id: "rruga_e_durresit",
+        name: "Rruga e Durrësit (Street Zone A)",
+        lat: 41.3170,
+        lng: 19.4520,
+        capacity: 50,
+        price: "50 ALL/hr",
+        payment: "SMS (50500)",
+        status: "Yellow"
+      },
+      {
+        id: "plazhi_veror",
+        name: "Plazhi Veror Parking (Seasonal)",
+        lat: 41.2850,
+        lng: 19.4500,
+        capacity: 300,
+        price: "Daily Rate",
+        payment: "Attendant / Cash",
+        status: "Red"
+      }
+    ];
+
+    // --- Helpers to access DOM lazily ---
+    const statusEl = () => document.getElementById("status-message");
+    const userIdEl = () => document.getElementById("user-id-display");
+    const listEl = () => document.getElementById("parking-list");
+    const mapEl = () => document.getElementById("parking-map");
+    const modalEl = () => document.getElementById("modal-container");
+
+    // --- Init Firebase & Auth ---
+    const initializeFirebase = async () => {
+      if (!firebaseConfig) {
+        console.error("Firebase configuration is missing.");
+        statusEl().textContent = "Error: Firebase configuration missing.";
+        return;
+      }
+
+      try {
+        const app = initializeApp(firebaseConfig);
+        db = getFirestore(app);
+        auth = getAuth(app);
+
+        if (initialAuthToken) {
+          await signInWithCustomToken(auth, initialAuthToken);
+        } else {
+          await signInAnonymously(auth);
+        }
+
+        onAuthStateChanged(auth, async (user) => {
+          if (!user) {
+            console.error("Authentication failed.");
+            statusEl().textContent = "Error: Authentication failed.";
+            return;
+          }
+
+          userId = user.uid;
+          statusEl().textContent = `User authenticated: ${userId.substring(0, 8)}…`;
+          userIdEl().textContent = `User ID: ${userId}`;
+
+          await seedStaticParkingData();
+          setupParkingListener();
+        });
+      } catch (error) {
+        console.error("Firebase Initialization Error:", error);
+        statusEl().textContent = `Init Error: ${error.message}`;
+      }
+    };
+
+    // --- Seed static zones if collection empty ---
+    const seedStaticParkingData = async () => {
+      const path = `artifacts/${appId}/public/data/parking_zones`;
+      const colRef = collection(db, path);
+      const snap = await getDocs(colRef);
+
+      if (!snap.empty) {
+        console.log("Parking zones already exist, skipping seed.");
+        return;
+      }
+
+      for (const zone of MOCK_ZONES) {
+        await setDoc(doc(db, path, zone.id), zone);
+      }
+      console.log("Static parking zones seeded.");
+    };
+
+    // --- Listen to parking zones (realtime) ---
+    const setupParkingListener = () => {
+      const path = `artifacts/${appId}/public/data/parking_zones`;
+      const colRef = collection(db, path);
+      const q = query(colRef);
+
+      onSnapshot(
+        q,
+        (snapshot) => {
+          const zones = [];
+          snapshot.forEach((docSnap) => {
+            zones.push({ id: docSnap.id, ...docSnap.data() });
+          });
+          renderParkingData(zones);
+        },
+        (error) => {
+          console.error("Error fetching parking data:", error);
+          statusEl().textContent = "Error loading parking data.";
+        }
+      );
+    };
+
+    // --- Submit user report (crowdsourced status) ---
+    window.submitReport = async (zoneId, status) => {
+      if (!userId) {
+        window.alertModal(
+          "Authentication Required",
+          "Please wait for authentication to complete before submitting a report."
+        );
+        return;
+      }
+
+      const report = {
+        zoneId,
+        status, // 'Green' or 'Red'
+        reportedAt: serverTimestamp(),
+        reporterId: userId
+      };
+
+      // central collection for reports (for future analytics/gamification)
+      const reportsPath = `artifacts/${appId}/public/data/parking_reports`;
+
+      try {
+        await addDoc(collection(db, reportsPath), report);
+
+        window.alertModal(
+          "Report Submitted!",
+          `Thank you for reporting ${zoneId} as ${status}.`
+        );
+
+        // immediate feedback on zone doc
+        const zoneDocRef = doc(
+          db,
+          `artifacts/${appId}/public/data/parking_zones`,
+          zoneId
+        );
+        await setDoc(
+          zoneDocRef,
+          { status, lastReported: serverTimestamp() },
+          { merge: true }
+        );
+      } catch (e) {
+        console.error("Error submitting report: ", e);
+        window.alertModal(
+          "Error",
+          "Could not submit report. Please try again."
+        );
+      }
+    };
+
+    // --- UI helpers ---
+    const getStatusColor = (status) => {
+      switch (status) {
+        case "Green":
+          return "bg-green-500 border-green-600";
+        case "Yellow":
+          return "bg-yellow-500 border-yellow-600";
+        case "Red":
+          return "bg-red-500 border-red-600";
+        default:
+          return "bg-gray-400 border-gray-500";
+      }
+    };
+
+    const renderParkingData = (zones) => {
+      // Map placeholder
+      mapEl().innerHTML = `
+        <img
+          src="https://placehold.co/800x400/1e293b/ffffff?text=Map+View+of+Durr%C3%ABs+Parking"
+          class="w-full h-48 object-cover rounded-xl"
+          alt="Placeholder map of Durrës"
+        />
+        <div class="text-center text-sm text-gray-400 mt-2">
+          Map integration (e.g., Google Maps / Leaflet) will go here.
+        </div>
+      `;
+
+      const container = listEl();
+      container.innerHTML = "";
+
+      if (!zones.length) {
+        container.innerHTML = `
+          <div class="text-center text-gray-500 p-8 bg-white rounded-xl shadow-inner">
+            No zones found yet.
+          </div>
+        `;
+        return;
+      }
+
+      zones.forEach((zone) => {
+        const colorClass = getStatusColor(zone.status);
+        const item = document.createElement("div");
+        item.className = `p-4 border-l-4 ${colorClass} bg-white shadow-lg rounded-xl flex flex-col space-y-2 transition duration-300 hover:shadow-xl`;
+
+        const lastReported =
+          zone.lastReported && zone.lastReported.toDate
+            ? zone.lastReported.toDate().toLocaleString()
+            : null;
+
+        item.innerHTML = `
+          <div class="flex items-center justify-between">
+            <h3 class="text-xl font-bold text-gray-800">${zone.name}</h3>
+            <span class="px-3 py-1 text-sm font-semibold rounded-full text-white ${colorClass}">
+              ${zone.status || "Unknown"}
+            </span>
+          </div>
+          <p class="text-gray-600 text-sm">
+            <span class="font-medium">Price:</span> ${zone.price || "n/a"}
+            &nbsp;|&nbsp;
+            <span class="font-medium">Payment:</span> ${zone.payment || "n/a"}
+          </p>
+          ${
+            lastReported
+              ? `<p class="text-xs text-gray-400">Last updated: ${lastReported}</p>`
+              : ""
+          }
+          <div class="flex space-x-2 pt-2">
+            <button
+              onclick="window.open('https://www.google.com/maps/dir/?api=1&destination=${zone.lat},${zone.lng}', '_blank')"
+              class="flex-1 bg-indigo-600 text-white py-2 px-4 rounded-lg text-sm font-medium hover:bg-indigo-700 transition duration-150"
+            >
+              <svg class="w-4 h-4 inline-block mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                  d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.828 0l-4.243-4.243a8 8 0 111.314 0z">
+                </path>
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                  d="M15 11a3 3 0 11-6 0 3 3 0 016 0z">
+                </path>
+              </svg>
+              Navigate
+            </button>
+            <button
+              onclick="window.showReportModal('${zone.id}', '${zone.name.replace(/'/g, "\\'")}')"
+              class="flex-1 bg-orange-500 text-white py-2 px-4 rounded-lg text-sm font-medium hover:bg-orange-600 transition duration-150"
+            >
+              <svg class="w-4 h-4 inline-block mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                  d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z">
+                </path>
+              </svg>
+              Report Status
+            </button>
+          </div>
+        `;
+
+        container.appendChild(item);
+      });
+    };
+
+    // --- Modals ---
+    window.alertModal = (title, message) => {
+      modalEl().innerHTML = `
+        <div class="fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center p-4 z-50">
+          <div class="bg-white rounded-xl p-6 w-full max-w-sm shadow-2xl">
+            <h3 class="text-lg font-bold text-gray-800 mb-2">${title}</h3>
+            <p class="text-sm text-gray-600 mb-4">${message}</p>
+            <button
+              onclick="document.getElementById('modal-container').innerHTML='';"
+              class="w-full bg-indigo-600 text-white py-2 rounded-lg hover:bg-indigo-700 transition"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      `;
+    };
+
+    window.showReportModal = (zoneId, zoneName) => {
+      modalEl().innerHTML = `
+        <div class="fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center p-4 z-50">
+          <div class="bg-white rounded-xl p-6 w-full max-w-sm shadow-2xl">
+            <h3 class="text-lg font-bold text-gray-800 mb-4">
+              Report Status for: ${zoneName}
+            </h3>
+            <p class="text-sm text-gray-600 mb-4">
+              Help other drivers by confirming the current availability.
+            </p>
+            <div class="flex space-x-3">
+              <button
+                onclick="window.submitReport('${zoneId}', 'Green'); document.getElementById('modal-container').innerHTML='';"
+                class="flex-1 bg-green-500 text-white py-3 rounded-xl font-bold hover:bg-green-600 transition"
+              >
+                Space Available
+              </button>
+              <button
+                onclick="window.submitReport('${zoneId}', 'Red'); document.getElementById('modal-container').innerHTML='';"
+                class="flex-1 bg-red-500 text-white py-3 rounded-xl font-bold hover:bg-red-600 transition"
+              >
+                Full / No Space
+              </button>
+            </div>
+            <button
+              onclick="document.getElementById('modal-container').innerHTML='';"
+              class="w-full mt-4 text-sm text-gray-500 hover:text-gray-700"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      `;
+    };
+
+    // Init
+    window.addEventListener("load", initializeFirebase);
+  </script>
+</body>
+</html>
